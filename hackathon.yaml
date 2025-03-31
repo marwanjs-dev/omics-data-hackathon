@@ -1,0 +1,25 @@
+name: hackathon
+channels:
+  - conda-forge
+  - defaults
+dependencies:
+  - r-base
+  - radian
+  - r-languageserver
+  - r-tidyverse
+  - r-caret
+  - r-caretEnsemble
+  - python=3.9
+  - pip
+  - pip:
+      - numpy==1.21.2
+      - pandas
+      - matplotlib
+      - protFeat
+      - scikit-learn
+      - scikit-image
+      - jupyter
+      - biopython
+      - pymc3
+
+
