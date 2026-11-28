@@ -1,0 +1,412 @@
+---
+title: "Functional PCA of dose responses in X_train"
+subtitle: "Dose-response curves over log10(dose) at the compound and gene level"
+format:
+  html:
+    toc: true
+    embed-resources: true
+    df-print: paged
+    fig-width: 8
+    fig-height: 5
+execute:
+  warning: false
+  message: false
+---
+
+Render from the project root, the folder that contains `data/`.
+
+Each training compound (MG-132 excluded: it has a single dose) was measured at the same 6 doses:
+0.04, 0.12, 0.37, 1.11, 3.33 and 10 µM. Treating the response as a **function of log10(dose)**,
+functional PCA (FPCA) finds the main shapes of dose response. Each curve is described as the
+mean curve plus a weighted sum of a few eigenfunctions:
+
+  curve(dose) ≈ mean(dose) + s₁·φ₁(dose) + s₂·φ₂(dose) + …
+
+The grid is the same for every compound, so FPCA here is the eigendecomposition of the 6 × 6
+covariance of the curves. Eigenfunctions are drawn as natural splines through the 6 doses. The
+one compound missing its 10 µM dose is scored from its 5 observed doses by least squares on the
+leading eigenfunctions, the PACE idea for incomplete curves.
+
+FPCA is run at two levels:
+
+1. **Compound activity curves.** One curve per compound: log(1 + number of probes with |z| > 2)
+   at each dose. This describes how strongly a compound acts and from which dose it switches on.
+2. **Gene dose-response curves.** One curve per compound × probe (86 × 978 = 84,108 curves). This
+   describes how individual genes respond across the dose range.
+
+```{r}
+#| label: setup
+library(tidyverse)
+
+blue <- "#257de0"; orange <- "#f47230"; aqua <- "#00b894"
+grey <- "#9c9c9c"; ink <- "#191919"; ink2 <- "#666666"
+theme_set(theme_minimal(base_size = 12) +
+            theme(panel.grid.minor = element_blank(),
+                  panel.grid.major = element_line(colour = "#ececec", linewidth = 0.3),
+                  axis.text = element_text(colour = ink2), axis.title = element_text(colour = ink2),
+                  plot.title = element_text(colour = ink, face = "bold"),
+                  plot.subtitle = element_text(colour = ink2), plot.title.position = "plot",
+                  strip.text = element_text(colour = ink, face = "bold", hjust = 0)))
+
+doses <- c(0.04, 0.12, 0.37, 1.11, 3.33, 10)
+ld    <- log10(doses)
+fine  <- seq(min(ld), max(ld), length.out = 120)
+dose_breaks <- list(breaks = ld, labels = c("0.04", "0.12", "0.37", "1.11", "3.33", "10"))
+short <- function(s) str_remove(s, " inhibitor$") |> str_replace("tubulin polymerization", "tubulin")
+
+x_train <- read_csv("data/X_train.csv.gz", show_col_types = FALSE)
+probes  <- grep("_at$", names(x_train), value = TRUE)
+train <- read_csv("data/meta_train.csv", show_col_types = FALSE) |>
+  inner_join(read_csv("data/y_train.csv", show_col_types = FALSE), by = "sample_id") |>
+  inner_join(x_train, by = "sample_id") |>
+  filter(compound != "BRD-K60230970") |>
+  mutate(di = match(round(dose_um, 2), doses))
+stopifnot(!anyNA(train$di))
+
+X     <- as.matrix(train[, probes])
+cmp   <- sort(unique(train$compound))
+moa   <- train |> distinct(compound, moa) |> deframe()
+row_c <- match(train$compound, cmp)
+
+# FPCA on a curves x 6 matrix (NA allowed for missing doses)
+fpca <- function(Y, K = 3) {
+  ok  <- complete.cases(Y)
+  mu  <- colMeans(Y[ok, ])
+  e   <- eigen(cov(Y[ok, ]), symmetric = TRUE)
+  phi <- e$vectors
+  # sign convention: phi1 positive overall, phi2 rising to the top dose, phi3 positive at the ends
+  if (sum(phi[, 1]) < 0) phi[, 1] <- -phi[, 1]
+  if (phi[6, 2] < 0)      phi[, 2] <- -phi[, 2]
+  if (phi[1, 3] + phi[6, 3] < 0) phi[, 3] <- -phi[, 3]
+  S <- matrix(NA, nrow(Y), K)
+  S[ok, ] <- sweep(Y[ok, ], 2, mu) %*% phi[, 1:K]
+  for (i in which(!ok)) {                          # incomplete curve: least squares on observed doses
+    o <- !is.na(Y[i, ])
+    S[i, ] <- qr.solve(phi[o, 1:K, drop = FALSE], Y[i, o] - mu[o])
+  }
+  list(mu = mu, phi = phi, lambda = e$values, ve = e$values / sum(e$values), scores = S)
+}
+
+smooth_fn <- function(v) splinefun(ld, v, method = "natural")(fine)
+```
+
+## 1. Compound activity curves
+
+```{r}
+#| label: activity
+act <- log1p(rowSums(abs(X) > 2))
+A <- matrix(NA, length(cmp), 6, dimnames = list(cmp, 1:6))
+A[cbind(row_c, train$di)] <- act
+
+fa <- fpca(A)
+tibble(component = paste0("FPC", 1:6), variance_explained = round(fa$ve, 3),
+       cumulative = round(cumsum(fa$ve), 3))
+```
+
+### 1a. The curves, one panel per class
+
+Each line is one compound. The panel's class is blue, and all other compounds are grey context.
+Quiet classes (JAK, PARP, PI3K, RAF, EGFR) stay low across the whole range, while loud classes
+(proteasome, HSP, HDAC) rise steeply.
+
+```{r}
+#| label: fig-activity-curves
+#| fig-height: 8
+#| fig-width: 9
+curves <- as_tibble(A, rownames = "compound") |>
+  pivot_longer(-compound, names_to = "di", values_to = "act", names_transform = as.integer) |>
+  mutate(ld = ld[di], moa = short(moa[compound])) |>
+  filter(!is.na(act))
+
+class_order <- curves |> summarise(a = mean(act), .by = moa) |> arrange(desc(a)) |> pull(moa)
+curves <- curves |> mutate(moa = factor(moa, levels = class_order))
+
+ggplot(curves, aes(ld, act, group = compound)) +
+  geom_line(data = select(curves, -moa), colour = "#e3e3e3", linewidth = 0.3) +
+  geom_line(colour = blue, linewidth = 0.7) +
+  geom_point(colour = blue, size = 0.9) +
+  facet_wrap(~ moa, ncol = 5) +
+  scale_x_continuous(breaks = dose_breaks$breaks, labels = dose_breaks$labels) +
+  labs(title = "Activity dose-response curves by mechanism class",
+       subtitle = "log(1 + probes with |z| > 2) at each dose; blue = the panel's class, grey = all other compounds",
+       x = "dose (µM, log scale)", y = "log(1 + active probes)") +
+  theme(axis.text.x = element_text(size = 7, angle = 90, vjust = 0.5),
+        panel.grid.major.x = element_blank())
+```
+
+### 1b. Modes of variation
+
+Think of each compound's activity curve as a line across the 6 doses. FPCA asks: **in which ways
+do these lines differ from the average line?** Every compound's line is the average line with
+three "knobs" turned: curve ≈ mean + FPC1 score·φ₁ + FPC2 score·φ₂ + FPC3 score·φ₃.
+
+**How to read the plot.** Each panel turns one knob and keeps the other two at zero.
+
+- **Dark line:** the average curve of all 86 compounds. It is the same in every panel: from about
+  58 responding probes at 0.04 µM to about 174 at 10 µM.
+- **Orange line:** an imaginary compound with a high score (+2 SD) on that component, mean + 2·√λₖ·φₖ.
+- **Blue line:** an imaginary compound with a low score (−2 SD), mean − 2·√λₖ·φₖ.
+- **Light grey lines:** the 86 real compounds, each moved along that component only by its own
+  score: mean + scoreₖ·φₖ. A grey line close to orange is a compound with a high score on that
+  component; close to blue, a low score. The grey lines are not the compounds' full curves (those
+  are in 1a); each panel shows only the part of the curve that one component explains.
+
+About 95% of compounds lie between the orange and the blue line on each component. The orange and
+blue lines are not real compounds; they show what turning one knob does to the average curve.
+
+```{r}
+#| label: fig-activity-modes
+#| fig-height: 4
+mode_label <- function(f, k, labels) sprintf("FPC%d (%.0f%%): %s", k, 100 * f$ve[k], labels[k])
+mode_curves <- function(f, K = 3, labels) {
+  map_dfr(1:K, \(k) {
+    s <- 2 * sqrt(f$lambda[k])
+    tibble(ld = fine, mean = smooth_fn(f$mu),
+           plus = smooth_fn(f$mu + s * f$phi[, k]), minus = smooth_fn(f$mu - s * f$phi[, k]),
+           comp = mode_label(f, k, labels))
+  })
+}
+# Every compound moved along one component only: mean + (its score) * phi_k
+compound_mode_curves <- function(f, K = 3, labels, ids) {
+  map_dfr(1:K, \(k) map_dfr(seq_along(ids), \(i)
+    tibble(ld = fine, y = smooth_fn(f$mu + f$scores[i, k] * f$phi[, k]), id = ids[i],
+           comp = mode_label(f, k, labels))))
+}
+plot_modes <- function(mc, title, ylab, bg = NULL) {
+  sub <- "dark = mean curve; orange = +2 SD; blue = -2 SD along the component"
+  p <- ggplot(mc, aes(ld))
+  if (!is.null(bg)) {
+    p <- p + geom_line(data = bg, aes(y = y, group = id), colour = "#d4d4d4", linewidth = 0.3)
+    sub <- paste0(sub, "\nlight grey = each of the 86 compounds moved along that component by its own score")
+  }
+  p +
+    geom_line(aes(y = minus), colour = blue, linewidth = 0.8) +
+    geom_line(aes(y = plus), colour = orange, linewidth = 0.8) +
+    geom_line(aes(y = mean), colour = ink, linewidth = 1) +
+    facet_wrap(~ comp, nrow = 1) +
+    scale_x_continuous(breaks = dose_breaks$breaks, labels = dose_breaks$labels) +
+    labs(title = title, subtitle = sub, x = "dose (µM, log scale)", y = ylab) +
+    theme(axis.text.x = element_text(size = 7, angle = 90, vjust = 0.5))
+}
+act_labels <- c("level, how loud", "slope, how steep", "curvature, how bent")
+plot_modes(mode_curves(fa, labels = act_labels),
+           "Main shapes of compound activity curves", "log(1 + active probes)",
+           bg = compound_mode_curves(fa, labels = act_labels, ids = cmp))
+```
+
+**FPC1, level: "How loud is the compound?" (77% of the differences)**
+
+- *The curves:* orange and blue are the dark line **shifted up and down, almost in parallel**,
+  slightly more in the middle doses. Orange reaches about 500–700 responding probes from 0.37 µM
+  on; blue stays at about 16–44 at every dose. This knob works like a volume control.
+- *Meaning:* how strongly the compound acts overall. High: many genes change at almost every dose
+  (HDAC BRD-K61397605, about 460 probes at every dose). Low: the compound barely does anything
+  (PARP BRD-K12737986, about 10 probes until the top dose).
+- *Use:* the most important component. It separates the loud classes (proteasome, HSP, MEK,
+  HDAC) from the quiet ones (PARP, RAF, JAK, AKT, EGFR).
+
+**FPC2, slope: "Does it get much stronger as the dose goes up?" (13%)**
+
+- *The curves:* orange and blue **cross the dark line near 0.6 µM**, like a see-saw. Orange is
+  lower than average at low doses and higher at high doses: a steep rise. Blue is higher at low
+  doses and flat or slightly falling afterwards. This knob tilts the curve.
+- *Meaning:* high (steep) = quiet at low dose, switching on strongly at high dose (HDAC
+  BRD-K12867552: 21 → 41 → 89 → 293 → 450 → 522 probes). Low (flat) = the response hardly changes
+  with dose. That happens in two ways: the compound is already maxed out at the lowest dose
+  (dose-sensitive; tubulin BRD-K78567475, about 200 probes at every dose), or it never does much
+  (inactive; most PARP, RAF and JAK compounds). The score is measured against the average curve,
+  which itself rises, so **read FPC2 together with FPC1**: flat and loud = already fully on at
+  the lowest dose, flat and quiet = inactive.
+- *Use:* modest. It mostly reflects the **dose sensitivity** of the individual compound (how low a
+  dose it needs to switch on) rather than its class.
+
+**FPC3, curvature: "Is the curve bent?" (4%)**
+
+- *The curves:* orange and blue **cross the dark line twice**, between 0.04 and 0.12 µM and just above 3.33 µM. Orange
+  is U-shaped: higher at both ends and lower in the middle. Blue is ∩-shaped: lower at both ends
+  and higher in the middle. This knob bends the curve.
+- *Meaning:* high (U) = for example a sudden jump only at the top dose (EGFR BRD-K33610132: about 20
+  probes until 3.33 µM, then 319 at 10 µM). Low (∩) = a rise in the middle that then levels off.
+- *Use:* hardly any. Each dose was measured once, so one odd well can bend the curve (JAK
+  BRD-K25630527: 226 probes at 0.04 µM, then about 30). FPC3 explains barely more than FPC4 (3%),
+  which is noise.
+
+| | question it answers | share of differences | useful for classes? |
+|---|---|---|---|
+| FPC1 | How strongly does it act overall? | 77% | yes: loud vs quiet classes |
+| FPC2 | Does it switch on late, or is it flat? | 13% | a little: mostly each compound's dose sensitivity |
+| FPC3 | Is the curve bent? | 4% | barely: mostly measurement noise |
+
+Two numbers, *how loud* and *how steep*, describe 90% of how compounds' dose responses differ.
+
+### 1c. The eigenfunctions themselves
+
+The plots above show each eigenfunction's effect on the mean curve. Here are the eigenfunctions
+φ₁–φ₃ on their own: the weight each dose gets in the compound's score,
+scoreₖ = Σ φₖ(dose) · (curve(dose) − mean(dose)). Points are the 6 weights; lines are a natural
+spline through them; the dashed line marks a weight of 0.
+
+```{r}
+#| label: fig-activity-eigenfunctions
+#| fig-height: 3.8
+plot_eigenfunctions <- function(f, labels, K = 3) {
+  comp <- sprintf("φ%d, FPC%d (%.0f%%): %s", 1:K, 1:K, 100 * f$ve[1:K], labels)
+  pts  <- map_dfr(1:K, \(k) tibble(ld = ld, w = f$phi[, k], comp = factor(comp[k], comp)))
+  lns  <- map_dfr(1:K, \(k) tibble(ld = fine, w = smooth_fn(f$phi[, k]), comp = factor(comp[k], comp)))
+  ggplot(pts, aes(ld, w)) +
+    geom_hline(yintercept = 0, colour = ink2, linetype = "dashed", linewidth = 0.4) +
+    geom_line(data = lns, colour = blue, linewidth = 0.8) +
+    geom_point(colour = blue, size = 2.4) +
+    geom_text(aes(label = sprintf("%.2f", w)), vjust = ifelse(pts$w >= 0, -0.9, 1.7),
+              size = 2.8, colour = ink2) +
+    facet_wrap(~ comp, nrow = 1) +
+    scale_x_continuous(breaks = dose_breaks$breaks, labels = dose_breaks$labels) +
+    scale_y_continuous(expand = expansion(mult = 0.15)) +
+    labs(x = "dose (µM, log scale)", y = "weight φ(dose)") +
+    theme(axis.text.x = element_text(size = 7, angle = 90, vjust = 0.5),
+          panel.grid.major.x = element_blank())
+}
+plot_eigenfunctions(fa, c("level", "slope", "curvature")) +
+  labs(title = "Eigenfunctions of the compound activity curves",
+       subtitle = "Weight of each dose in the FPC score; each eigenfunction has unit length")
+```
+
+- **φ₁, level:** every weight is positive, so the score is a weighted average of the curve, with
+  most weight around 1 µM.
+- **φ₂, slope:** negative at low doses and positive at high doses, crossing zero near 0.6 µM. The
+  score compares the top of the curve with the bottom, relative to the mean curve. Because the mean
+  curve itself rises with dose, a flat curve gets a negative score whether it is flat-high
+  (already fully on at the lowest dose) or flat-low (inactive). Read it together with FPC1.
+- **φ₃, curvature:** positive at both ends and negative in the middle (U-shape). Its extremes are
+  driven mostly by single-dose spikes, since each dose has one signature.
+
+### 1d. Compounds in FPC1–FPC2 space
+
+```{r}
+#| label: fig-activity-scores
+#| fig-height: 7.5
+#| fig-width: 9
+sc <- tibble(compound = cmp, moa = factor(short(moa[cmp]), levels = class_order),
+             FPC1 = fa$scores[, 1], FPC2 = fa$scores[, 2])
+
+ggplot(sc, aes(FPC1, FPC2)) +
+  geom_hline(yintercept = 0, colour = "#dddddd") + geom_vline(xintercept = 0, colour = "#dddddd") +
+  geom_point(data = select(sc, -moa), colour = "#dcdcdc", size = 1.2) +
+  geom_point(colour = blue, size = 2.2) +
+  facet_wrap(~ moa, ncol = 5) +
+  labs(title = "Activity FPC scores by class",
+       subtitle = sprintf("FPC1 = overall activity (%.0f%%); FPC2 = steeper (+) vs flatter (-) than average (%.0f%%)",
+                          100 * fa$ve[1], 100 * fa$ve[2]),
+       x = "FPC1 score (level)", y = "FPC2 score (slope)") +
+  theme(panel.grid = element_blank(),
+        panel.border = element_rect(colour = "#ececec", fill = NA))
+```
+
+## 2. Gene dose-response curves
+
+Every compound × probe pair gives one 6-point curve. FPCA on all 84,108 curves finds the typical
+shapes in which a gene responds to increasing dose.
+
+```{r}
+#| label: genes
+arr <- array(NA_real_, c(length(cmp), 6, length(probes)))
+for (j in seq_along(probes)) arr[cbind(row_c, train$di, j)] <- X[, j]
+G <- do.call(rbind, map(seq_along(cmp), \(i) t(arr[i, , ])))    # (compound x probe) x 6
+G_cmp <- rep(cmp, each = length(probes))
+
+fg <- fpca(G)
+tibble(component = paste0("FPC", 1:6), variance_explained = round(fg$ve, 3),
+       cumulative = round(cumsum(fg$ve), 3))
+```
+
+### 2a. Eigenfunctions and variance explained
+
+```{r}
+#| label: fig-gene-modes
+#| fig-height: 4
+plot_modes(mode_curves(fg, labels = c("magnitude", "early vs late", "curvature")),
+           "Main shapes of gene dose-response curves", "z-score")
+```
+
+```{r}
+#| label: fig-gene-scree
+#| fig-height: 3.5
+tibble(k = factor(paste0("FPC", 1:6), levels = paste0("FPC", 1:6)), ve = fg$ve) |>
+  ggplot(aes(k, ve)) +
+  geom_col(fill = blue, width = 0.6) +
+  geom_hline(yintercept = mean(fg$ve[4:6]), colour = ink2, linetype = "dashed", linewidth = 0.4) +
+  annotate("text", x = 6.4, y = mean(fg$ve[4:6]), label = "noise floor", hjust = 1, vjust = -0.6,
+           colour = ink2, size = 3.2) +
+  scale_y_continuous(labels = scales::percent) +
+  labs(title = "Variance explained by each gene-curve component",
+       subtitle = "FPC4-6 are flat at about 5% each: dose-to-dose noise, not structure",
+       x = NULL, y = "variance explained") +
+  theme(panel.grid.major.x = element_blank())
+```
+
+- **FPC1, magnitude:** a response that grows with dose, weights rising from 0.16 at 0.04 µM to 0.56
+  at 10 µM. A gene's FPC1 score is essentially its average response, positive for up and
+  negative for down.
+- **FPC2, early vs late:** low doses against the top dose. It separates genes that respond at low
+  dose and plateau from genes that switch on only at 10 µM.
+- **FPC3, curvature:** the middle against the ends.
+- **FPC4–6:** equal, at about 5% each, which is what pure noise across 6 doses looks like. Only
+  about 3 functional components carry signal.
+
+### 2b. Magnitude and shape per class
+
+Each compound gets a FPC score per probe. Two summaries are taken over its 978 probes:
+
+- **magnitude** = RMS of FPC1 scores (how strongly its genes respond overall)
+- **shape index** = RMS(FPC2) / RMS(FPC1) (how much of the response is in *when* along the dose
+  range rather than *how much*)
+
+For pure noise, every component has the same variance, so the shape index would be about 1
+(dashed line). A compound with little real signal therefore drifts toward 1, whatever its true
+dose shape.
+
+```{r}
+#| label: fig-gene-class
+#| fig-height: 6
+cmp_sum <- tibble(compound = G_cmp, s1 = fg$scores[, 1], s2 = fg$scores[, 2]) |>
+  summarise(magnitude = sqrt(mean(s1^2)), shape_index = sqrt(mean(s2^2)) / sqrt(mean(s1^2)),
+            .by = compound) |>
+  mutate(moa = short(moa[compound]))
+
+lvl <- cmp_sum |> summarise(m = median(magnitude), .by = moa) |> arrange(m) |> pull(moa)
+
+cmp_sum |>
+  pivot_longer(c(magnitude, shape_index), names_to = "measure") |>
+  mutate(moa = factor(moa, levels = lvl),
+         measure = recode(measure, magnitude = "Magnitude: RMS of FPC1 scores",
+                          shape_index = "Shape index: RMS(FPC2) / RMS(FPC1)")) |>
+  ggplot(aes(value, moa)) +
+  geom_vline(data = tibble(measure = "Shape index: RMS(FPC2) / RMS(FPC1)", x = 1),
+             aes(xintercept = x), colour = ink2, linetype = "dashed", linewidth = 0.4) +
+  geom_point(colour = blue, alpha = 0.65, size = 2) +
+  stat_summary(fun = median, geom = "point", shape = "|", size = 6, colour = ink) +
+  facet_wrap(~ measure, scales = "free_x") +
+  labs(title = "Gene-level dose-response magnitude and shape by class",
+       subtitle = "One dot per compound; bar = class median. Classes ordered by median magnitude",
+       x = NULL, y = NULL) +
+  theme(panel.grid.major.y = element_blank())
+```
+
+## Reading the FPCA
+
+- **Dose response is low-dimensional.** At the compound level, one component (overall activity)
+  carries 77% of the variation and onset another 13%. At the gene level, 3 components carry
+  signal and the rest is noise.
+- **Magnitude dominates shape.** Classes separate mostly by *how strongly* and *which* genes
+  respond (FPC1), and much less by *when* along the dose range (FPC2/FPC3). This matches
+  `model_dose.qmd`, where ANOVA selection kept almost only level features, and dose-curve
+  features did not beat the mean signature.
+- **Loud classes have a compact dose shape.** Proteasome, MEK and HSP have a low shape index
+  (about 0.3): their genes respond with a consistent, monotone dose pattern. HDAC and
+  topoisomerase vary more in shape between compounds. HDAC compounds tend to switch on late
+  (positive activity FPC2), and mTOR compounds are active from the lowest dose (negative FPC2).
+- **Quiet classes are quiet at every dose.** PARP, RAF, JAK, AKT, EGFR and PI3K have the lowest
+  activity FPC1, and their onset scores are near zero or negative, not the late onset that an
+  under-dosed compound would show. Their high gene shape index (0.67–0.78) sits close to the
+  noise value of 1, so it reflects weak signal rather than a distinctive dose shape. Their low
+  signal looks like a property of the biology in A549, not a dosing problem.
