@@ -1,0 +1,464 @@
+---
+title: "MoA models with and without batch correction"
+subtitle: "glmnet, random forest and xgboost under grouped, repeated cross-validation"
+params:
+  n_repeat: 5    # 1 = only the supplied cv_fold from meta_train.csv
+  correction: true   # false = no batch correction (only the `none` variant)
+  weights: balanced  # balanced = equal weight per compound and per class; none = every signature weight 1
+format:
+  html:
+    toc: true
+    embed-resources: true
+    df-print: paged
+    fig-width: 8
+    fig-height: 5
+execute:
+  warning: false
+  message: false
+---
+
+Render from the project root, the folder that contains `data/`. The cross-validation is cached in
+`results/model_batch_cv.rds`. Set `rerun <- TRUE` in the setup chunk to recompute it.
+
+## Design
+
+### Cross-validation: grouped by compound, stratified by class, repeated
+
+Each compound appears at up to 6 doses, and those signatures are close to duplicates of each
+other. If doses of one compound land in both the training and validation folds, the model
+recognises the compound rather than its mechanism, and the score is inflated. The test set
+also holds only unseen compounds. So:
+
+- **Group by compound.** All doses of a compound stay in the same fold.
+- **Stratify by class.** Every mechanism class has at least 3 compounds after the QC compound
+  is removed. Spreading each class across the 4 folds keeps every class in every training set.
+- **Repeat.** With 86 compounds, one 4-fold split is noisy: one compound in a 4-compound class
+  moves that class's F1 by about 0.25. Repeat 1 uses the supplied `cv_fold`, and repeats 2–5
+  are new stratified grouped splits. All models and corrections see the *same* splits, so
+  differences between them are paired.
+- **Nested tuning.** Hyperparameters (glmnet λ, xgboost rounds) are chosen inside each training
+  fold with an inner 3-fold split, also grouped by compound. Validation compounds never
+  influence tuning.
+- **Score at the compound level.** Each signature gets class probabilities. A compound's
+  probabilities are the activity-weighted mean over its doses, as in the starter kit. Then
+  macro-F1 (primary), balanced accuracy and top-1 accuracy are computed over the 86
+  compounds.
+- **Why not leave-one-experiment-out?** Every test experiment also contains training
+  compounds, and compounds are nested in experiments, so grouping by compound already matches
+  the test situation.
+
+### The QC compound
+
+BRD-K60230970 (MG-132, 300 wells at 20 µM) is **removed from all model fitting**. Its wells are
+used only to estimate the two batch corrections. That uses no class labels, so it doesn't leak
+labels into the cross-validation.
+
+### Three preprocessing variants
+
+| variant | what it does |
+|---|---|
+| `none` | the L1000 z-scores as given (already robust-z-scored against each plate) |
+| `gain` | **control-based scaling.** Each signature is divided by its experiment's MG-132 gain, the slope of the experiment's MG-132 wells on the consensus MG-132 signature. This undoes "this experiment reads everything weaker or stronger". |
+| `ruv` | **control-based batch-subspace removal (RUV-style).** From the 25 experiment medians of MG-132 minus the consensus, keep the part orthogonal to the MG-132 signature itself, so proteasome biology is kept. The top `k` directions of that offset matrix are batch directions, and they are projected out of every signature. |
+
+ComBat-style mean/variance correction per experiment isn't included. Over all ~360 wells per
+experiment, gene medians are already about 0 and experiment explains about 2% of gene
+variance, because the per-plate z-scoring has already done that job.
+
+## Setup
+
+```{r}
+#| label: setup
+library(tidyverse)
+library(glmnet)
+library(ranger)
+library(xgboost)
+library(parallel)
+
+rerun    <- FALSE                    # TRUE to recompute the cross-validation
+n_repeat <- params$n_repeat          # repeat 1 is always the supplied cv_fold
+cache    <- sprintf("results/model_batch_cv%s%s%s.rds",
+                    if (n_repeat == 5) "" else sprintf("_r%d", n_repeat),
+                    if (params$correction) "" else "_nocorr",
+                    if (params$weights == "balanced") "" else "_unweighted")
+n_cores  <- max(1, detectCores() - 1)
+cat(if (n_repeat == 1) "Validation: supplied cv_fold from meta_train.csv only (4 folds)\n"
+    else sprintf("Validation: supplied cv_fold + %d extra stratified grouped splits\n", n_repeat - 1))
+k_ruv    <- 3                        # batch directions removed by `ruv`
+qc_compound <- "BRD-K60230970"
+
+blue <- "#257de0"; orange <- "#f47230"; aqua <- "#00b894"
+grey <- "#9c9c9c"; ink <- "#191919"; ink2 <- "#666666"
+theme_set(theme_minimal(base_size = 12) +
+            theme(panel.grid.minor = element_blank(),
+                  panel.grid.major = element_line(colour = "#ececec", linewidth = 0.3),
+                  axis.text = element_text(colour = ink2), axis.title = element_text(colour = ink2),
+                  plot.title = element_text(colour = ink, face = "bold"),
+                  plot.subtitle = element_text(colour = ink2), plot.title.position = "plot"))
+
+rd <- function(f) read_csv(file.path("data", f), show_col_types = FALSE)
+classes <- readLines("data/classes.txt")
+probes  <- grep("_at$", names(rd("X_train.csv.gz") |> head(1)), value = TRUE)
+exp_of  <- function(id) str_extract(id, "^REP\\.A\\d+")
+
+train_all <- rd("meta_train.csv") |>
+  inner_join(rd("y_train.csv"), by = "sample_id") |>
+  inner_join(rd("X_train.csv.gz") |> select(sample_id, all_of(probes)), by = "sample_id") |>
+  mutate(experiment = exp_of(sample_id), .after = sample_id)
+
+test <- rd("meta_test.csv") |>
+  inner_join(rd("X_test.csv.gz") |> select(sample_id, all_of(probes)), by = "sample_id") |>
+  mutate(experiment = exp_of(sample_id), .after = sample_id)
+
+qc    <- train_all |> filter(compound == qc_compound)
+train <- train_all |> filter(compound != qc_compound)
+
+cat(sprintf("training: %d signatures, %d compounds, %d classes (QC compound removed: %d wells)\n",
+            nrow(train), n_distinct(train$compound), n_distinct(train$moa), nrow(qc)))
+cat(sprintf("test: %d signatures, %d compounds\n", nrow(test), n_distinct(test$compound)))
+```
+
+## Batch corrections, estimated from the MG-132 wells
+
+```{r}
+#| label: corrections
+M    <- as.matrix(qc[, probes])
+cons <- apply(M, 2, median)
+
+# gain: per-experiment median of each well's slope on the consensus
+qc_gain <- tibble(experiment = qc$experiment,
+                  gain = apply(M, 1, \(r) coef(lm(r ~ cons))[2])) |>
+  summarise(gain = median(gain), .by = experiment)
+
+# ruv: batch directions from experiment offsets, orthogonal to the MG-132 signature
+E  <- t(sapply(split(seq_len(nrow(M)), qc$experiment), \(i) apply(M[i, , drop = FALSE], 2, median)))
+O  <- sweep(E, 2, cons)
+u  <- cons / sqrt(sum(cons^2))
+O_perp <- O - (O %*% u) %*% t(u)
+sv <- svd(O_perp)
+V  <- sv$v[, seq_len(k_ruv), drop = FALSE]
+
+correct <- function(X, experiment, method) {
+  switch(method,
+         none = X,
+         gain = X / qc_gain$gain[match(experiment, qc_gain$experiment)],
+         ruv  = X - (X %*% V) %*% t(V))
+}
+methods <- if (params$correction) c("none", "gain", "ruv") else "none"
+cat("Preprocessing variants:", paste(methods, collapse = ", "), "\n")
+
+stopifnot(all(unique(c(train$experiment, test$experiment)) %in% qc_gain$experiment))
+
+tibble(direction = seq_len(min(8, length(sv$d))),
+       share_of_batch_offset_variance = round(sv$d[direction]^2 / sum(sv$d^2), 3),
+       removed = direction <= k_ruv)
+```
+
+The table shows how much of the between-experiment offset each batch direction carries.
+`ruv` removes the first `r k_ruv`.
+
+## Models
+
+All three models are fitted at the signature level with **balanced weights**: each compound
+gets the same total weight however many doses it has, and each class gets the same total
+weight however many compounds it has.
+
+- **glmnet:** multinomial elastic net (α = 0.5, grouped penalty across classes, features
+  standardised). λ is chosen by inner grouped CV on multinomial deviance.
+- **random forest (`ranger`):** 1,000 probability trees, `mtry` = √978 ≈ 31.
+- **xgboost:** `multi:softprob`, η = 0.05, depth 4, row subsample 0.8, column subsample 0.3.
+  The number of rounds is chosen by inner grouped CV with early stopping (patience 30).
+
+```{r}
+#| label: models
+balanced_weights <- function(df) {
+  if (params$weights == "none") return(rep(1, nrow(df)))   # unweighted run
+  df |>
+    mutate(n_c = n(), .by = compound) |>
+    mutate(n_k = n_distinct(compound), .by = moa) |>
+    transmute(w = 1 / (n_c * n_k)) |>
+    pull(w) |>
+    (\(w) w / mean(w))()
+}
+
+# Stratified grouped fold assignment: compounds of each class are spread round-robin.
+group_folds <- function(df, k, seed) {
+  set.seed(seed)
+  df |>
+    distinct(compound, moa) |>
+    slice_sample(prop = 1) |>
+    mutate(fold = (row_number() + sample.int(k, 1)) %% k, .by = moa) |>
+    select(compound, fold)
+}
+
+pad_classes <- function(P, lv) {
+  out <- matrix(0, nrow(P), length(classes), dimnames = list(NULL, classes))
+  out[, lv] <- P
+  out
+}
+
+fit_predict <- function(model, Xtr, ytr, w, inner, Xte) {
+  ytr <- droplevels(ytr); lv <- levels(ytr); K <- length(lv)
+  P <- switch(model,
+    glmnet = {
+      cv <- cv.glmnet(Xtr, ytr, family = "multinomial", type.multinomial = "grouped",
+                      alpha = 0.5, weights = w, foldid = inner, nlambda = 40,
+                      type.measure = "deviance")
+      predict(cv, Xte, s = "lambda.min", type = "response")[, , 1]
+    },
+    rf = {
+      fit <- ranger(x = Xtr, y = ytr, probability = TRUE, num.trees = 1000,
+                    case.weights = w, num.threads = 1, seed = 1)
+      predict(fit, Xte, num.threads = 1)$predictions[, lv]
+    },
+    xgboost = {
+      d <- xgb.DMatrix(Xtr, label = as.integer(ytr) - 1, weight = w)
+      params <- list(objective = "multi:softprob", num_class = K, eta = 0.05,
+                     max_depth = 4, subsample = 0.8, colsample_bytree = 0.3,
+                     eval_metric = "mlogloss", nthread = 1)
+      cv <- xgb.cv(params, d, nrounds = 600, folds = split(seq_along(ytr), inner),
+                   early_stopping_rounds = 30, verbose = 0)
+      best <- cv$early_stop$best_iteration
+      if (is.null(best)) best <- which.min(cv$evaluation_log$test_mlogloss_mean)
+      fit <- xgb.train(params, d, nrounds = best, verbose = 0)
+      p <- predict(fit, xgb.DMatrix(Xte))
+      if (is.null(dim(p))) p <- matrix(p, ncol = K, byrow = TRUE)
+      p
+    })
+  P <- matrix(P, ncol = K, dimnames = list(NULL, lv))
+  pad_classes(P, lv)
+}
+models <- c("glmnet", "rf", "xgboost")
+```
+
+```{r}
+#| label: metrics
+activity <- function(X) rowSums(abs(X) > 2)
+
+to_compound <- function(P, compound, weight) {
+  P <- P * (weight + 1)
+  num <- rowsum(P, compound)
+  num / as.vector(rowsum(weight + 1, compound))
+}
+
+compound_metrics <- function(S, truth) {           # S: compounds x classes, truth: named vector
+  S <- S[names(truth), , drop = FALSE]
+  pred <- colnames(S)[max.col(S, ties.method = "first")]
+  labs <- sort(unique(truth))
+  per <- map_dfr(labs, \(c) {
+    tp <- sum(pred == c & truth == c)
+    rec <- tp / sum(truth == c)
+    prec <- if (sum(pred == c)) tp / sum(pred == c) else 0
+    tibble(class = c, recall = rec, precision = prec,
+           f1 = if (rec + prec > 0) 2 * rec * prec / (rec + prec) else 0)
+  })
+  rank_true <- map_int(seq_along(truth), \(i) match(truth[i], colnames(S)[order(-S[i, ])]))
+  list(summary = tibble(macro_f1 = mean(per$f1),
+                        balanced_accuracy = mean(per$recall),
+                        top1 = mean(pred == truth),
+                        top3 = mean(rank_true <= 3)),          # true class among the 3 highest scores
+       per_class = per)
+}
+```
+
+## Cross-validation
+
+```{r}
+#| label: cv
+truth <- train |> distinct(compound, moa) |> deframe()
+
+splits <- c(list(train |> distinct(compound, fold = cv_fold)),
+            map(seq_len(n_repeat - 1), \(r) group_folds(train, 4, seed = 100 + r)))
+
+X_raw   <- as.matrix(train[, probes])
+act_raw <- activity(X_raw)
+X_by_method <- set_names(map(methods, \(m) correct(X_raw, train$experiment, m)), methods)
+
+tasks <- expand_grid(rep = seq_len(n_repeat), fold = 0:3, method = methods)
+
+run_task <- function(i) {
+  t   <- tasks[i, ]
+  fid <- splits[[t$rep]]$fold[match(train$compound, splits[[t$rep]]$compound)]
+  tr  <- fid != t$fold; va <- !tr
+  dtr <- train[tr, ]
+  inner_map <- group_folds(dtr, 3, seed = 1000 * t$rep + t$fold)
+  inner <- inner_map$fold[match(dtr$compound, inner_map$compound)] + 1
+  X <- X_by_method[[t$method]]
+  map_dfr(models, \(m) {
+    P <- fit_predict(m, X[tr, ], factor(dtr$moa, levels = classes),
+                     balanced_weights(dtr), inner, X[va, ])
+    as_tibble(P) |>
+      mutate(sample_id = train$sample_id[va], compound = train$compound[va],
+             w = act_raw[va], model = m, method = t$method, rep = t$rep, fold = t$fold,
+             .before = 1)
+  })
+}
+
+if (rerun || !file.exists(cache)) {
+  t0 <- Sys.time()
+  oof <- bind_rows(mclapply(seq_len(nrow(tasks)), run_task, mc.cores = n_cores,
+                            mc.preschedule = FALSE))
+  saveRDS(oof, cache)
+  cat("cross-validation took", format(round(Sys.time() - t0, 1)), "\n")
+} else {
+  oof <- readRDS(cache)
+}
+
+stopifnot(nrow(oof) == nrow(train) * n_repeat * length(models) * length(methods))
+```
+
+```{r}
+#| label: cv-scores
+score_one <- function(df) {
+  S <- to_compound(as.matrix(df[, classes]), df$compound, df$w)
+  compound_metrics(S, truth)
+}
+
+scores <- oof |>
+  nest(.by = c(model, method, rep)) |>
+  mutate(res = map(data, score_one),
+         summary = map(res, "summary")) |>
+  select(model, method, rep, summary) |>
+  unnest(summary) |>
+  mutate(method = factor(method, levels = methods))
+
+summary_tbl <- scores |>
+  summarise(across(c(macro_f1, balanced_accuracy, top1, top3),
+                   list(mean = mean, sd = sd)), .by = c(model, method)) |>
+  arrange(desc(macro_f1_mean))
+
+summary_tbl |> mutate(across(where(is.numeric), \(v) round(v, 3)))
+```
+
+### Macro-F1 by model and correction
+
+Each small dot is one repeat of 4-fold CV, and the large dot is the mean over the repeats.
+
+```{r}
+#| label: fig-cv
+pal <- c(none = grey, gain = blue, ruv = orange)
+
+ggplot(scores, aes(macro_f1, fct_rev(factor(model)), colour = method)) +
+  geom_point(position = position_dodge(width = 0.6), alpha = 0.45, size = 1.8) +
+  stat_summary(fun = mean, geom = "point", size = 4,
+               position = position_dodge(width = 0.6)) +
+  scale_colour_manual(values = pal, name = "batch correction") +
+  labs(title = "Compound-level macro-F1 under grouped cross-validation",
+       subtitle = sprintf("%d repeats x 4 folds, 86 compounds; QC compound removed", n_repeat),
+       x = "macro-F1", y = NULL) +
+  theme(legend.position = "top", legend.justification = "left",
+        panel.grid.major.y = element_blank())
+```
+
+### Paired difference from no correction
+
+Every correction is scored on the same splits as `none`. The difference per repeat is therefore
+a paired comparison, which is sharper than comparing the two means.
+
+```{r}
+#| label: fig-delta
+#| eval: !expr params$correction
+delta <- scores |>
+  select(model, method, rep, macro_f1) |>
+  pivot_wider(names_from = method, values_from = macro_f1) |>
+  pivot_longer(c(gain, ruv), names_to = "method", values_to = "f1") |>
+  mutate(delta = f1 - none)
+
+delta_tbl <- delta |>
+  summarise(mean_delta = mean(delta), sd_delta = sd(delta),
+            repeats_better = sum(delta > 0), repeats_worse = sum(delta < 0),
+            .by = c(model, method))
+delta_tbl |> mutate(across(where(is.double), \(v) round(v, 3)))
+
+ggplot(delta, aes(delta, fct_rev(factor(model)), colour = method)) +
+  geom_vline(xintercept = 0, colour = ink2, linewidth = 0.4) +
+  geom_point(position = position_dodge(width = 0.5), alpha = 0.5, size = 1.8) +
+  stat_summary(fun = mean, geom = "point", size = 4, position = position_dodge(width = 0.5)) +
+  scale_colour_manual(values = pal[c("gain", "ruv")], name = "batch correction") +
+  labs(title = "Change in macro-F1 vs no correction, same splits",
+       subtitle = "Right of zero = the correction helped; one dot per repeat",
+       x = "macro-F1 difference", y = NULL) +
+  theme(legend.position = "top", legend.justification = "left",
+        panel.grid.major.y = element_blank())
+```
+
+### Per-class F1
+
+The mean over repeats. Batch correction should matter most for the quiet classes (JAK, PARP,
+PI3K, RAF, EGFR).
+
+```{r}
+#| label: fig-per-class
+#| fig-height: 6.5
+per_class <- oof |>
+  nest(.by = c(model, method, rep)) |>
+  mutate(pc = map(data, \(df) score_one(df)$per_class)) |>
+  select(-data) |>
+  unnest(pc) |>
+  summarise(f1 = mean(f1), .by = c(model, method, class)) |>
+  mutate(method = factor(method, levels = methods))
+
+class_order <- per_class |> summarise(f1 = mean(f1), .by = class) |> arrange(f1) |> pull(class)
+
+ggplot(per_class, aes(f1, factor(class, levels = class_order), colour = method)) +
+  geom_point(position = position_dodge(width = 0.6), size = 2.2) +
+  facet_wrap(~ model, nrow = 1) +
+  scale_colour_manual(values = pal, name = "batch correction") +
+  scale_x_continuous(limits = c(0, 1), breaks = c(0, 0.5, 1)) +
+  labs(title = "Per-class F1, mean over repeats", x = "F1", y = NULL) +
+  theme(legend.position = "top", legend.justification = "left",
+        panel.grid.major.y = element_blank())
+```
+
+## Final models and test predictions
+
+Each model × correction is refitted on all 86 training compounds. Tuning uses an inner 3-fold
+grouped split, as in the CV. Test compound scores are written to
+`results/submission_<model>_<correction>.csv`.
+
+```{r}
+#| label: final
+#| eval: !expr params$n_repeat == 5
+X_test_raw <- as.matrix(test[, probes])
+inner_map  <- group_folds(train, 3, seed = 7)
+inner_all  <- inner_map$fold[match(train$compound, inner_map$compound)] + 1
+w_all      <- balanced_weights(train)
+
+final_grid <- expand_grid(model = models, method = methods)
+subs <- mclapply(seq_len(nrow(final_grid)), \(i) {
+  g <- final_grid[i, ]
+  P <- fit_predict(g$model, X_by_method[[g$method]], factor(train$moa, levels = classes),
+                   w_all, inner_all, correct(X_test_raw, test$experiment, g$method))
+  S <- to_compound(P, test$compound, activity(X_test_raw))
+  out <- as_tibble(S, rownames = "compound")
+  write_csv(out, sprintf("results/submission_%s_%s.csv", g$model, g$method))
+  out |> mutate(model = g$model, method = g$method)
+}, mc.cores = n_cores, mc.preschedule = FALSE) |> bind_rows()
+
+top_calls <- subs |>
+  pivot_longer(all_of(classes), names_to = "class", values_to = "p") |>
+  slice_max(p, n = 1, by = c(compound, model, method), with_ties = FALSE)
+
+top_calls |>
+  summarise(agreement = n_distinct(class) == 1, .by = compound) |>
+  summarise(compounds = n(), all_9_agree = sum(agreement))
+```
+
+## Recommendation
+
+```{r}
+#| label: best
+best <- summary_tbl |> slice_max(macro_f1_mean, n = 1)
+cat(sprintf("Best mean macro-F1: %s + %s = %.3f (SD over repeats %.3f)\n",
+            best$model, best$method, best$macro_f1_mean, best$macro_f1_sd))
+```
+
+How to read the results:
+
+- **Treat gaps under about 0.03–0.05 macro-F1 as ties.** That is the spread between repeats of
+  the same model. Prefer the paired differences above to a gap between means.
+- **Adopt a correction only if it helps consistently.** It should be better in most repeats,
+  and for more than one model. Otherwise stay with `none`, which is simpler and equally
+  defensible.
+- **For the submission,** take the best model × correction. Or, if the top few are tied,
+  average their probabilities.

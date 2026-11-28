@@ -1,0 +1,348 @@
+---
+title: "Functional data analysis of dose responses: results"
+subtitle: "All approaches from ANALYSIS_PLAN_FDA.md, validated on the supplied cv_fold"
+params:
+  n_repeat: 1
+format:
+  html:
+    toc: true
+    embed-resources: true
+    df-print: paged
+    fig-width: 8
+    fig-height: 5
+execute:
+  warning: false
+  message: false
+---
+
+Render from the project root after `Rscript R/run_fda_all.R 1`. Code:
+
+| file | role |
+|---|---|
+| `R/fda_common.R` | data, gain correction, splits, metrics, CV runner |
+| `R/fda_representations.R` | Phase 1 representations |
+| `R/fda_models.R` | Phases 2–4 models with inner-CV tuning |
+| `R/run_fda_all.R` | runs everything |
+
+**Validation design.** The 4 folds are the supplied `cv_fold` from `meta_train.csv`. All doses of a
+compound stay in one fold. All tuning and supervised selection (limma top-k, λ, thresholds,
+keepX, boosting iterations) use an inner 3-fold grouped split inside each training fold.
+Functional bases (FPCA, MFPCA, registration target) are fitted without labels on the 1,285
+unlabeled + 86 training compounds.
+
+**Reference.** `P5_signature_rf` is the signature-level random forest + gain correction from
+`model_batch.qmd`, re-run in this pipeline. It reproduces the earlier cv_fold result exactly
+(0.737).
+
+**With a single split, the 4 folds are the only replication.** The decision rule is: an approach
+beats the reference only if its macro-F1 is ≥ 0.02 higher **and** it is better in ≥ 3 of the 4
+folds. With ~21 compounds per fold, differences under about 0.03–0.05 are noise.
+
+```{r}
+#| label: setup
+source("R/fda_common.R")
+blue <- "#257de0"; orange <- "#f47230"; aqua <- "#00b894"; yellow <- "#f2a600"; magenta <- "#ee7fac"
+grey <- "#9c9c9c"; ink <- "#191919"; ink2 <- "#666666"
+theme_set(theme_minimal(base_size = 12) +
+            theme(panel.grid.minor = element_blank(),
+                  panel.grid.major = element_line(colour = "#ececec", linewidth = 0.3),
+                  axis.text = element_text(colour = ink2), axis.title = element_text(colour = ink2),
+                  plot.title = element_text(colour = ink, face = "bold"),
+                  plot.subtitle = element_text(colour = ink2), plot.title.position = "plot",
+                  strip.text = element_text(colour = ink, face = "bold", hjust = 0)))
+nr <- params$n_repeat
+R  <- readRDS("results/fda/representations.rds")
+S  <- readRDS(sprintf("results/fda/scores_r%d.rds", nr))
+oof <- readRDS(sprintf("results/fda/oof_all_r%d.rds", nr))
+ctx <- fda_context(TRUE)
+ref_name <- "P5_signature_rf"
+short <- \(s) str_remove(s, " inhibitor$") |> str_replace("tubulin polymerization", "tubulin")
+```
+
+## 1. Phase 1: functional representations
+
+### Smoothing (R1) and pooled FPCA (R2)
+
+Each gene's 6-point dose curve is smoothed with cubic B-splines (5 basis functions) and a
+second-derivative roughness penalty. λ is chosen by generalised cross-validation (GCV) pooled
+over 50,000 unlabeled curves.
+
+```{r}
+#| label: fig-gcv
+#| fig-height: 3.5
+fp <- R$fpca_fit
+ggplot(fp$gcv, aes(log10(lambda), gcv)) +
+  geom_line(colour = blue, linewidth = 0.8) + geom_point(colour = blue, size = 2) +
+  geom_vline(xintercept = log10(fp$lambda), colour = ink2, linetype = "dashed") +
+  labs(title = "GCV prefers heavy smoothing",
+       subtitle = sprintf("Chosen λ = %g. GCV is flat from about λ = 1 upward: gene dose curves are close to linear in log-dose",
+                          fp$lambda),
+       x = "log10(λ)", y = "mean GCV")
+```
+
+```{r}
+#| label: fig-harmonics
+#| fig-height: 3.5
+fine <- seq(min(FDA$ld), max(FDA$ld), length.out = 100)
+B <- fda::eval.basis(fine, fp$basis)
+harm <- B %*% fp$harm_coef
+tibble(ld = rep(fine, 3), value = as.vector(harm),
+       comp = rep(sprintf("FPC%d (%.1f%%)", 1:3, 100 * fp$varprop[1:3]), each = length(fine))) |>
+  ggplot(aes(ld, value, colour = comp)) +
+  geom_hline(yintercept = 0, colour = "#dddddd") +
+  geom_line(linewidth = 1) +
+  scale_colour_manual(values = c(blue, orange, aqua), name = NULL) +
+  scale_x_continuous(breaks = FDA$ld, labels = FDA$doses) +
+  labs(title = "Pooled FPCA eigenfunctions of smoothed gene dose curves",
+       subtitle = "Fitted on 1,371 unlabeled + training compounds x 978 probes",
+       x = "dose (µM, log scale)", y = "eigenfunction") +
+  theme(legend.position = "top", legend.justification = "left")
+```
+
+### Multivariate FPCA (R3)
+
+Two stages:
+1. Gene-space PCA on all unlabeled + training signatures gives 30 eigengenes.
+2. Each compound becomes 30 eigengene dose curves. A univariate FPCA (3 components) of each
+   curve, followed by a PCA of the concatenated scores (Happ & Greven MFPCA), gives 30
+   compound-level scores.
+
+```{r}
+#| label: fig-mfpca
+#| fig-height: 3.5
+tibble(k = 1:30, v = R$mfpca_fit$varprop[1:30]) |>
+  ggplot(aes(k, v)) + geom_col(fill = blue, width = 0.7) +
+  scale_y_continuous(labels = scales::percent) +
+  labs(title = "MFPCA variance explained per component",
+       subtitle = sprintf("30 eigengenes capture %.0f%% of gene-space variance; 30 MFPCs capture %.0f%% of the functional variance",
+                          100 * sum(R$mfpca_fit$gene_varprop), 100 * sum(R$mfpca_fit$varprop[1:30])),
+       x = "MFPC", y = "variance explained")
+```
+
+### Registration (R5) and Hill features (R6)
+
+```{r}
+#| label: fig-reg-hill
+#| fig-height: 6
+cls <- tibble(compound = ctx$cmp, moa = short(as.character(ctx$y)))
+reg <- tibble(compound = names(R$shifts), shift = R$shifts) |> inner_join(cls, by = "compound")
+hill <- as_tibble(R$mats$hill, rownames = "compound") |> inner_join(cls, by = "compound")
+lv <- hill |> summarise(m = median(hill_top), .by = moa) |> arrange(m) |> pull(moa)
+
+bind_rows(reg |> transmute(moa, value = shift, what = "Shift, log10 µM (+ = later)"),
+          hill |> transmute(moa, value = hill_log_ec50, what = "Hill log10 EC50 (µM)"),
+          hill |> transmute(moa, value = hill_top, what = "Hill top")) |>
+  mutate(moa = factor(moa, levels = lv)) |>
+  ggplot(aes(value, moa)) +
+  geom_point(colour = blue, alpha = 0.6, size = 1.8) +
+  stat_summary(fun = median, geom = "point", shape = "|", size = 5, colour = ink) +
+  facet_wrap(~ what, scales = "free_x") +
+  labs(title = "Potency features by class (training compounds)",
+       subtitle = sprintf("%.0f%% of shifts sit at the ±1 bound and %.0f%% of curves are too flat to register",
+                          100 * mean(abs(R$shifts) > 0.99), 100 * mean(R$shifts == 0)),
+       x = NULL, y = NULL) +
+  theme(panel.grid.major.y = element_blank(), strip.text = element_text(size = 9))
+```
+
+## 2. Results of all approaches
+
+```{r}
+#| label: results
+fs  <- S$fold_scores
+ref <- fs |> filter(approach == ref_name) |> select(rep, fold, ref = macro_f1)
+fold_cmp <- fs |> left_join(ref, by = c("rep", "fold")) |>
+  summarise(folds_better = sum(macro_f1 > ref + 1e-9), folds_worse = sum(macro_f1 < ref - 1e-9),
+            .by = approach)
+
+res <- S$scores |>
+  summarise(macro_f1 = mean(macro_f1), balanced_accuracy = mean(balanced_accuracy),
+            top1 = mean(top1), log_loss = mean(log_loss), .by = c(approach, phase)) |>
+  left_join(fold_cmp, by = "approach") |>
+  mutate(delta = macro_f1 - macro_f1[approach == ref_name],
+         beats_reference = delta >= 0.02 & folds_better >= 3,
+         representation = str_match(approach, "^P\\d_(fpca_hill|consensus|fpca|registered|mfpca|eig10|activity)_")[, 2],
+         representation = if_else(phase == 5, "signature", representation),
+         method = str_remove(approach, "^P\\d_(fpca_hill|consensus|fpca|registered|mfpca|eig10|activity)_")) |>
+  arrange(desc(macro_f1))
+
+res |> select(approach, phase, macro_f1, delta, folds_better, folds_worse, top1, log_loss, beats_reference) |>
+  mutate(across(where(is.double), \(v) round(v, 3)))
+```
+
+```{r}
+#| label: fig-ranking
+#| fig-height: 12
+#| fig-width: 8.5
+phase_lab <- c(`2` = "2 classifier", `3` = "3 embedded", `4` = "4 functional", `5` = "5 signature / hybrid")
+ref_val <- res$macro_f1[res$approach == ref_name]
+res |>
+  mutate(phase = phase_lab[as.character(phase)], approach = fct_reorder(approach, macro_f1)) |>
+  ggplot(aes(macro_f1, approach, colour = phase)) +
+  geom_vline(xintercept = ref_val, colour = ink2, linetype = "dashed", linewidth = 0.4) +
+  geom_segment(aes(x = 0, xend = macro_f1, yend = approach), colour = "#e6e6e6", linewidth = 0.4) +
+  geom_point(size = 2.4) +
+  scale_colour_manual(values = c(blue, orange, aqua, magenta), name = NULL) +
+  coord_cartesian(xlim = c(0, 0.85)) +
+  labs(title = "Macro-F1 of every approach on the supplied cv_fold",
+       subtitle = sprintf("Dashed = signature-level random forest + gain (%.3f), the reference", ref_val),
+       x = "macro-F1 (86 compounds, out-of-fold)", y = NULL) +
+  theme(legend.position = "top", legend.justification = "left",
+        panel.grid.major.y = element_blank(), axis.text.y = element_text(size = 7.5))
+```
+
+### Which choices matter? Averages over the Phase 2 grid
+
+```{r}
+#| label: fig-effects
+#| fig-height: 4.5
+p2 <- res |> filter(phase == 2) |>
+  mutate(model = str_extract(method, "^[a-z]+"),
+         filter = if_else(str_detect(method, "_limma$"), "limma top-k", "no filter"))
+
+eff <- bind_rows(
+  p2 |> summarise(macro_f1 = mean(macro_f1), n = n(), .by = representation) |>
+    transmute(factor = "Representation", level = representation, macro_f1, n),
+  p2 |> summarise(macro_f1 = mean(macro_f1), n = n(), .by = model) |>
+    transmute(factor = "Classifier", level = model, macro_f1, n),
+  p2 |> filter(representation != "mfpca") |> summarise(macro_f1 = mean(macro_f1), n = n(), .by = filter) |>
+    transmute(factor = "Filter (excl. MFPCA)", level = filter, macro_f1, n))
+
+ggplot(eff, aes(macro_f1, fct_reorder(level, macro_f1))) +
+  geom_segment(aes(x = 0.3, xend = macro_f1, yend = fct_reorder(level, macro_f1)), colour = "#e6e6e6") +
+  geom_point(colour = blue, size = 3) +
+  geom_text(aes(label = sprintf("%.3f", macro_f1)), hjust = -0.3, size = 3, colour = ink2) +
+  facet_wrap(~ factor, scales = "free_y", ncol = 3) +
+  coord_cartesian(xlim = c(0.3, 0.8)) +
+  labs(title = "Mean macro-F1 across the Phase 2 grid, by design choice",
+       subtitle = "Each point averages all Phase 2 configurations sharing that choice",
+       x = "mean macro-F1", y = NULL) +
+  theme(panel.grid.major.y = element_blank())
+```
+
+### Per-class F1: top approaches vs the reference
+
+```{r}
+#| label: fig-per-class
+#| fig-height: 6
+top_names <- unique(c(ref_name, res$approach[1:6]))
+per_class <- oof |> filter(approach %in% top_names) |>
+  nest(.by = c(approach, rep)) |>
+  mutate(pc = map(data, \(d) {
+    Sm <- as.matrix(d[, ctx$classes]); y <- as.character(ctx$y[match(d$compound, ctx$cmp)])
+    pred <- ctx$classes[max.col(Sm, ties.method = "first")]
+    map_dfr(sort(unique(y)), \(c) { tp <- sum(pred == c & y == c); r <- tp / sum(y == c)
+      p <- if (sum(pred == c)) tp / sum(pred == c) else 0
+      tibble(class = c, f1 = if (r + p > 0) 2 * r * p / (r + p) else 0) })
+  })) |> select(approach, pc) |> unnest(pc) |>
+  summarise(f1 = mean(f1), .by = c(approach, class))
+
+ord_cls <- per_class |> filter(approach == ref_name) |> arrange(f1) |> pull(class)
+per_class |>
+  mutate(class = factor(short(class), levels = short(ord_cls)),
+         approach = factor(approach, levels = top_names)) |>
+  ggplot(aes(approach, class, fill = f1)) +
+  geom_tile(colour = "white", linewidth = 0.6) +
+  geom_text(aes(label = sprintf("%.2f", f1), colour = f1 > 0.6), size = 3) +
+  scale_fill_gradient(low = "#f4f8fd", high = "#0e3d7e", limits = c(0, 1), name = "F1") +
+  scale_colour_manual(values = c(`TRUE` = "white", `FALSE` = ink), guide = "none") +
+  labs(title = "Per-class F1 (out-of-fold)", subtitle = "First column = reference", x = NULL, y = NULL) +
+  theme(axis.text.x = element_text(angle = 35, hjust = 1, size = 8), panel.grid = element_blank())
+```
+
+## 3. Ensemble (post hoc, optimistic)
+
+Probability average of the reference and the best non-reference approaches. The members were
+chosen after seeing the CV results, so this score is **optimistic** and only suggests what a
+pre-specified ensemble might achieve.
+
+```{r}
+#| label: ensemble
+ens_sets <- list(
+  "reference + best compound-level" = c(ref_name, res |> filter(phase %in% 2:4) |> slice_head(n = 1) |> pull(approach)),
+  "reference + best hybrid" = c(ref_name, res |> filter(phase == 5, approach != ref_name) |> slice_head(n = 1) |> pull(approach)),
+  "top 3 overall" = res$approach[1:3])
+map_dfr(names(ens_sets), \(nm) {
+  d <- oof |> filter(approach %in% ens_sets[[nm]]) |>
+    summarise(across(all_of(ctx$classes), mean), .by = c(compound, rep))
+  fda_metrics(as.matrix(d[, ctx$classes]), ctx$y[match(d$compound, ctx$cmp)], ctx$classes) |>
+    mutate(ensemble = nm, members = paste(ens_sets[[nm]], collapse = " + "), .before = 1)
+}) |> mutate(across(where(is.double), \(v) round(v, 3)))
+```
+
+## 4. Stability selection (E7): genes that carry the class signal
+
+Multinomial grouped lasso on the consensus signatures of all 86 training compounds.
+Complementary-pairs subsampling (`stabs`), q = 30 genes per fit, cutoff 0.75. A probe is
+**stable** if it is selected in at least 75% of the 100 subsamples. `top_class` is the class
+with the largest mean |z| for that probe, and `direction` is the sign of that mean.
+
+```{r}
+#| label: stability
+st <- readRDS("results/fda/stability_selection.rds")
+cat(sprintf("Stable probes: %d; per-family error bound (PFER) = %.2f\n",
+            sum(st$table$stable), attr(st$table, "pfer_bound")))
+st$table |> filter(selection_prob >= 0.5) |>
+  mutate(top_class = short(top_class), direction = if_else(direction > 0, "up", "down"),
+         selection_prob = round(selection_prob, 2))
+```
+
+No probe reaches the 0.75 cutoff; the highest selection probability is 0.68. With about 43
+compounds per subsample and 15 classes, which genes the lasso picks varies between subsamples.
+The probes above 0.5 are still biologically coherent:
+
+- DUSP6 and DUSP4 are down with MEK inhibitors. They are classic ERK-pathway feedback targets.
+- FAS is up with topoisomerase inhibitors. It is a p53 target, and A549 has wild-type p53.
+- PHGDH is down with mTOR inhibitors.
+
+Treat this list as candidate markers, not a validated signature.
+
+## 5. Submissions
+
+```{r}
+#| label: subs
+tibble(file = list.files("results", pattern = "^submission_fda_.*csv$", full.names = TRUE)) |>
+  mutate(compounds = map_int(file, \(f) nrow(read_csv(f, show_col_types = FALSE))))
+```
+
+## 6. Conclusions
+
+```{r}
+#| label: conclusion-numbers
+best <- res |> filter(approach != ref_name) |> slice_max(macro_f1, n = 1)
+fold_cmp |> filter(approach %in% c(best$approach, "P3_fpca_boruta", "P2_fpca_glmnet_limma", "P5_hybrid_sig_mfpca"))
+```
+
+1. **Nothing beats the signature-level random forest under the decision rule.**
+   - The best approach overall is the consensus signature + limma top-k + random forest, at 0.743
+     against the reference's 0.737. That is +0.005, better in only 2 of 4 folds: a tie.
+   - Every other approach is below the reference.
+2. **Functional representations don't add class information beyond the mean response.**
+   - The best functional representation is pooled FPCA with limma top-k. It reaches 0.70 with
+     glmnet, and with Boruta + random forest.
+   - MFPCA (30 scores), registration and Hill potency features are all lower.
+   - Adding MFPCA or Hill features to the signature-level random forest (the hybrids) *lowers*
+     macro-F1 by 0.05–0.07.
+3. **Supervised selection matters most.** At the compound level, the limma moderated-F top-k
+   filter improves nearly every model, often by 0.05–0.2. With 86 compounds and 1,000–3,000
+   features, most features are noise.
+4. **Fully functional models are weakest.** These are FDboost on eigengene curves, functional
+   kNN, and `pfr` on the activity curve. The activity curve alone carries almost no class
+   information (macro-F1 0.10–0.14), consistent with the FPCA finding that classes differ in
+   *which* genes respond, not in dose shape.
+5. **Dose dynamics in this data:** gene curves are near-linear in log-dose (GCV), registration is
+   weakly identified, and Hill potency features don't separate classes. With 6 noisy points per
+   curve, the functional view mostly adds variance.
+6. **Different approaches are strong on different classes, but averaging doesn't help.**
+   - Compound-level FPCA + limma models are much better than the reference on JAK
+     (0.43 vs 0.00), EGFR and AKT.
+   - They are worse on CDK, RAF and PARP.
+   - Simple probability averaging (section 3) still scores 0.72–0.73, below both members, even
+     though its members were chosen after the fact.
+   - A per-class combination might use this complementarity, but with 3–4 compounds per class it
+     can't be validated here.
+7. **Recommendation.**
+   - Keep the signature-level random forest (`results/submission_rf_gain.csv` or `_none`) as the
+     submission.
+   - `results/submission_fda_P2_consensus_rf_limma.csv` is a statistically tied alternative.
+   - These results use the single supplied split. Confirm any choice with
+     `Rscript R/run_fda_all.R 5` before relying on differences under about 0.05.

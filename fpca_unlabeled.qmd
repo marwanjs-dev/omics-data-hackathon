@@ -1,0 +1,329 @@
+---
+title: "Functional PCA of dose responses in X_unlabeled"
+subtitle: "1,285 unlabeled compounds: activity curves and gene dose-response curves over log10(dose)"
+format:
+  html:
+    toc: true
+    embed-resources: true
+    df-print: paged
+    fig-width: 8
+    fig-height: 5
+execute:
+  warning: false
+  message: false
+---
+
+Render from the project root, the folder that contains `data/`.
+
+`X_unlabeled.csv.gz` holds 7,993 signatures. Bortezomib (BRD-K50691590) is the proteasome-inhibitor
+positive control, with 299 wells at a single dose, so it has no dose curve and is excluded. That
+leaves **1,285 compounds**: 1,259 with all 6 doses (0.04–10 µM), 20 with 5 and 6 with 4. Ten
+compounds have 2–3 signatures at 0.04 µM; these are averaged.
+
+This is the same FPCA as `fpca.qmd`, which used the 86 training compounds, here on 15× more
+compounds. The data are the **raw L1000 z-scores, with no batch correction**.
+
+- Each curve is described as mean(dose) + Σₖ sₖ·φₖ(dose).
+- The dose grid is regular, so FPCA is the eigendecomposition of the 6 × 6 covariance of the
+  complete curves.
+- Eigenfunctions are drawn as natural splines through the 6 doses.
+- Compounds with a missing dose are scored by least squares on the observed doses (the PACE idea).
+
+The unlabeled compounds have no classes. To show where the mechanism classes fall in the
+unlabeled landscape, the 86 labeled training compounds are **projected** onto the unlabeled FPCA.
+They don't contribute to fitting it.
+
+```{r}
+#| label: setup
+library(tidyverse)
+
+blue <- "#257de0"; orange <- "#f47230"; aqua <- "#00b894"
+grey <- "#9c9c9c"; ink <- "#191919"; ink2 <- "#666666"
+theme_set(theme_minimal(base_size = 12) +
+            theme(panel.grid.minor = element_blank(),
+                  panel.grid.major = element_line(colour = "#ececec", linewidth = 0.3),
+                  axis.text = element_text(colour = ink2), axis.title = element_text(colour = ink2),
+                  plot.title = element_text(colour = ink, face = "bold"),
+                  plot.subtitle = element_text(colour = ink2), plot.title.position = "plot",
+                  strip.text = element_text(colour = ink, face = "bold", hjust = 0)))
+
+doses <- c(0.04, 0.12, 0.37, 1.11, 3.33, 10)
+ld    <- log10(doses)
+fine  <- seq(min(ld), max(ld), length.out = 120)
+xs    <- scale_x_continuous(breaks = ld, labels = c("0.04", "0.12", "0.37", "1.11", "3.33", "10"))
+short <- function(s) str_remove(s, " inhibitor$") |> str_replace("tubulin polymerization", "tubulin")
+
+unl <- read_csv("data/X_unlabeled.csv.gz", show_col_types = FALSE) |>
+  filter(compound != "BRD-K50691590")
+probes <- grep("_at$", names(unl), value = TRUE)
+train <- read_csv("data/meta_train.csv", show_col_types = FALSE) |>
+  inner_join(read_csv("data/y_train.csv", show_col_types = FALSE), by = "sample_id") |>
+  inner_join(read_csv("data/X_train.csv.gz", show_col_types = FALSE), by = "sample_id") |>
+  filter(compound != "BRD-K60230970")
+
+to_array <- function(df) {                        # compounds x 6 doses x probes, NA = missing dose
+  cmp <- sort(unique(df$compound)); di <- match(round(df$dose_um, 2), doses)
+  stopifnot(!anyNA(di))
+  # some unlabeled compounds have 2-3 signatures at the same dose: average them
+  key <- paste(match(df$compound, cmp), di)
+  X <- rowsum(as.matrix(df[, probes]), key, reorder = FALSE)
+  X <- X / as.vector(table(key)[rownames(X)])
+  rc <- as.integer(sub(" .*", "", rownames(X))); dd <- as.integer(sub(".* ", "", rownames(X)))
+  arr <- array(NA_real_, c(length(cmp), 6, length(probes)), dimnames = list(cmp, NULL, probes))
+  for (j in seq_along(probes)) arr[cbind(rc, dd, j)] <- X[, j]
+  arr
+}
+A_unl <- to_array(unl); A_tr <- to_array(train)
+moa <- train |> distinct(compound, moa) |> deframe()
+
+tibble(set = c("unlabeled", "training (projected)"),
+       compounds = c(dim(A_unl)[1], dim(A_tr)[1]),
+       with_6_doses = c(sum(!apply(is.na(A_unl[, , 1]), 1, any)), sum(!apply(is.na(A_tr[, , 1]), 1, any))))
+
+# FPCA on a curves x 6 matrix; project() scores any curves (NA allowed) on the fitted basis
+fpca_fit <- function(Y) {
+  ok <- complete.cases(Y); mu <- colMeans(Y[ok, ])
+  e <- eigen(cov(Y[ok, ]), symmetric = TRUE); phi <- e$vectors
+  if (sum(phi[, 1]) < 0) phi[, 1] <- -phi[, 1]
+  if (phi[6, 2] < 0)      phi[, 2] <- -phi[, 2]
+  if (phi[1, 3] + phi[6, 3] < 0) phi[, 3] <- -phi[, 3]
+  list(mu = mu, phi = phi, lambda = e$values, ve = e$values / sum(e$values))
+}
+project <- function(f, Y, K = 3) {
+  S <- matrix(NA_real_, nrow(Y), K)
+  ok <- complete.cases(Y)
+  S[ok, ] <- sweep(Y[ok, , drop = FALSE], 2, f$mu) %*% f$phi[, 1:K]
+  for (i in which(!ok)) { o <- !is.na(Y[i, ])
+    S[i, ] <- qr.solve(f$phi[o, 1:K, drop = FALSE], Y[i, o] - f$mu[o]) }
+  S
+}
+smooth_fn <- function(v) splinefun(ld, v, method = "natural")(fine)
+mode_curves <- function(f, labels, K = 3) map_dfr(1:K, \(k) {
+  s <- 2 * sqrt(f$lambda[k])
+  tibble(ld = fine, mean = smooth_fn(f$mu), plus = smooth_fn(f$mu + s * f$phi[, k]),
+         minus = smooth_fn(f$mu - s * f$phi[, k]),
+         comp = sprintf("FPC%d (%.0f%%): %s", k, 100 * f$ve[k], labels[k]))
+})
+plot_modes <- function(mc, title, ylab) {
+  ggplot(mc, aes(ld)) +
+    geom_line(aes(y = minus), colour = blue, linewidth = 0.8) +
+    geom_line(aes(y = plus), colour = orange, linewidth = 0.8) +
+    geom_line(aes(y = mean), colour = ink, linewidth = 1) +
+    facet_wrap(~ comp, nrow = 1) + xs +
+    labs(title = title, subtitle = "dark = mean curve; orange = +2 SD; blue = -2 SD along the component",
+         x = "dose (µM, log scale)", y = ylab) +
+    theme(axis.text.x = element_text(size = 7, angle = 90, vjust = 0.5))
+}
+```
+
+## 1. Compound activity curves
+
+Activity at each dose is log(1 + number of probes with |z| ≥ 2), CMap's *signature strength*.
+
+```{r}
+#| label: activity
+activity <- function(A) { a <- apply(A, c(1, 2), \(v) if (all(is.na(v))) NA else log1p(sum(abs(v) >= 2)))
+  colnames(a) <- 1:6; a }
+act_unl <- activity(A_unl); act_tr <- activity(A_tr)
+fa <- fpca_fit(act_unl)
+tibble(component = paste0("FPC", 1:6), variance_explained = round(fa$ve, 3),
+       cumulative = round(cumsum(fa$ve), 3))
+```
+
+### 1a. The landscape of activity curves
+
+The bands show the spread of the 1,285 unlabeled activity curves at each dose (central 50% and
+90%, with the median line). The grey lines are 60 randomly chosen compounds.
+
+```{r}
+#| label: fig-activity-fan
+set.seed(1)
+band <- as_tibble(act_unl) |> setNames(1:6) |>
+  pivot_longer(everything(), names_to = "di", values_to = "a", names_transform = as.integer) |>
+  filter(!is.na(a)) |>
+  summarise(q05 = quantile(a, .05), q25 = quantile(a, .25), q50 = median(a),
+            q75 = quantile(a, .75), q95 = quantile(a, .95), .by = di) |>
+  mutate(ld = ld[di])
+samp <- as_tibble(act_unl[sample(nrow(act_unl), 60), ], rownames = "compound") |>
+  pivot_longer(-compound, names_to = "di", values_to = "a", names_transform = as.integer) |>
+  mutate(ld = ld[di]) |> filter(!is.na(a))
+
+ggplot(band, aes(ld)) +
+  geom_ribbon(aes(ymin = q05, ymax = q95), fill = blue, alpha = 0.15) +
+  geom_ribbon(aes(ymin = q25, ymax = q75), fill = blue, alpha = 0.3) +
+  geom_line(data = samp, aes(y = a, group = compound), colour = grey, alpha = 0.35, linewidth = 0.3) +
+  geom_line(aes(y = q50), colour = ink, linewidth = 1) +
+  geom_hline(yintercept = log1p(44), colour = ink2, linetype = "dashed", linewidth = 0.4) +
+  annotate("text", x = max(ld), y = log1p(44), label = "chance level (~44 probes)", hjust = 1,
+           vjust = -0.5, size = 3, colour = ink2) +
+  xs +
+  labs(title = "Activity dose-response curves of 1,285 unlabeled compounds",
+       subtitle = "Bands = central 50% and 90%; black = median; grey = 60 random compounds",
+       x = "dose (µM, log scale)", y = "log(1 + probes with |z| ≥ 2)")
+```
+
+The dashed line marks about 44 probes, the number expected to pass |z| ≥ 2 by chance alone if
+z ~ N(0, 1). A compound whose whole curve sits near it shows little transcriptional activity.
+
+### 1b. Modes of variation
+
+```{r}
+#| label: fig-activity-modes
+#| fig-height: 4
+plot_modes(mode_curves(fa, c("overall activity", "onset: low vs high dose", "curvature")),
+           "Main shapes of unlabeled activity curves", "log(1 + active probes)")
+```
+
+### 1c. Where do the mechanism classes sit?
+
+The grey cloud is the 1,285 unlabeled compounds in FPC1–FPC2 space. Blue points are the training
+compounds of each class, projected onto the same basis.
+
+```{r}
+#| label: fig-activity-scores
+#| fig-height: 7.5
+#| fig-width: 9
+sc_unl <- tibble(compound = rownames(act_unl), FPC1 = project(fa, act_unl)[, 1],
+                 FPC2 = project(fa, act_unl)[, 2])
+S_tr <- project(fa, act_tr)
+sc_tr <- tibble(compound = rownames(act_tr), FPC1 = S_tr[, 1], FPC2 = S_tr[, 2],
+                moa = short(moa[rownames(act_tr)]))
+lv <- sc_tr |> summarise(m = median(FPC1), .by = moa) |> arrange(desc(m)) |> pull(moa)
+
+ggplot(sc_tr |> mutate(moa = factor(moa, levels = lv)), aes(FPC1, FPC2)) +
+  geom_point(data = sc_unl, colour = "#dcdcdc", size = 0.5, alpha = 0.7) +
+  geom_point(colour = blue, size = 2.2) +
+  facet_wrap(~ moa, ncol = 5) +
+  coord_cartesian(xlim = quantile(sc_unl$FPC1, c(.002, .998)), ylim = quantile(sc_unl$FPC2, c(.005, .995))) +
+  labs(title = "Training compounds projected onto the unlabeled activity FPCA",
+       subtitle = "Grey = 1,285 unlabeled compounds; blue = training compounds of the panel's class",
+       x = "FPC1 score (overall activity)", y = "FPC2 score (late + / early - onset)") +
+  theme(panel.grid = element_blank(), panel.border = element_rect(colour = "#ececec", fill = NA))
+```
+
+```{r}
+#| label: activity-quiet
+quiet_share <- mean(apply(act_unl, 1, \(a) max(a, na.rm = TRUE)) < log1p(100))
+cat(sprintf("Unlabeled compounds whose activity never exceeds 100 probes at any dose: %.0f%%\n",
+            100 * quiet_share))
+```
+
+## 2. Gene dose-response curves
+
+Every unlabeled compound × probe pair is one 6-point curve: 1,285 × 978 ≈ 1.26 million curves.
+
+```{r}
+#| label: genes
+curves_of <- function(A) do.call(rbind, lapply(seq_len(dim(A)[1]), \(i) t(A[i, , ])))
+G_unl <- curves_of(A_unl)
+fg <- fpca_fit(G_unl)
+fg_tr <- fpca_fit(curves_of(A_tr))                  # training-only FPCA, for comparison
+cat(sprintf("%s gene curves (%s complete)\n", format(nrow(G_unl), big.mark = ","),
+            format(sum(complete.cases(G_unl)), big.mark = ",")))
+tibble(component = paste0("FPC", 1:6),
+       unlabeled = round(fg$ve, 3), training_only = round(fg_tr$ve, 3),
+       eigenfunction_cosine = round(abs(colSums(fg$phi * fg_tr$phi)), 3))
+```
+
+The last column is the |cosine| between each unlabeled eigenfunction and the matching training
+eigenfunction. Values near 1 mean the same shape is recovered from 15× more data.
+
+### 2a. Modes and variance explained
+
+```{r}
+#| label: fig-gene-modes
+#| fig-height: 4
+plot_modes(mode_curves(fg, c("magnitude", "early vs late", "curvature")),
+           "Main shapes of unlabeled gene dose-response curves", "z-score")
+```
+
+```{r}
+#| label: fig-gene-scree
+#| fig-height: 3.5
+tibble(k = factor(rep(paste0("FPC", 1:6), 2), levels = paste0("FPC", 1:6)),
+       ve = c(fg$ve, fg_tr$ve),
+       set = rep(c("unlabeled (1,285 compounds)", "training (86 compounds)"), each = 6)) |>
+  ggplot(aes(k, ve, fill = set)) +
+  geom_col(position = position_dodge(width = 0.7), width = 0.65) +
+  scale_fill_manual(values = c("unlabeled (1,285 compounds)" = blue, "training (86 compounds)" = grey), name = NULL) +
+  scale_y_continuous(labels = scales::percent) +
+  labs(title = "Variance explained by each gene-curve component",
+       subtitle = "Unlabeled vs training-only FPCA; FPC4-6 form the flat noise floor in both",
+       x = NULL, y = "variance explained") +
+  theme(legend.position = "top", legend.justification = "left", panel.grid.major.x = element_blank())
+```
+
+### 2b. Magnitude and shape per compound
+
+For each compound, over its 978 probes:
+- **magnitude** = RMS of FPC1 scores
+- **shape index** = RMS(FPC2) / RMS(FPC1)
+
+Pure noise would give a shape index of about 1 (dashed line). Grey points are unlabeled
+compounds and blue points are training compounds, scored with the unlabeled basis.
+
+```{r}
+#| label: fig-gene-compound
+cmp_summary <- function(A) {
+  S <- project(fg, curves_of(A), K = 2)
+  tibble(compound = rep(dimnames(A)[[1]], each = dim(A)[3]), s1 = S[, 1], s2 = S[, 2]) |>
+    summarise(magnitude = sqrt(mean(s1^2)), shape_index = sqrt(mean(s2^2)) / sqrt(mean(s1^2)),
+              .by = compound)
+}
+cs_unl <- cmp_summary(A_unl); cs_tr <- cmp_summary(A_tr)
+
+ggplot(cs_unl, aes(magnitude, shape_index)) +
+  geom_hline(yintercept = 1, colour = ink2, linetype = "dashed", linewidth = 0.4) +
+  geom_point(colour = grey, alpha = 0.35, size = 1) +
+  geom_point(data = cs_tr, colour = blue, size = 1.8) +
+  scale_x_log10() +
+  labs(title = "Weak compounds drift toward the noise value of the shape index",
+       subtitle = "Grey = unlabeled compounds; blue = training compounds (same basis)",
+       x = "magnitude: RMS of FPC1 scores (log scale)", y = "shape index: RMS(FPC2) / RMS(FPC1)")
+```
+
+## Reading the FPCA
+
+```{r}
+#| label: summary-numbers
+tibble(quantity = c("activity FPC1 / FPC2 variance (unlabeled)", "gene FPC1 / FPC2 / FPC3 variance (unlabeled)",
+                    "gene eigenfunction |cosine| unlabeled vs training (FPC1, FPC2, FPC3)",
+                    "unlabeled compounds never above 100 active probes",
+                    "correlation of magnitude and shape index (unlabeled, log magnitude)"),
+       value = c(sprintf("%.0f%% / %.0f%%", 100 * fa$ve[1], 100 * fa$ve[2]),
+                 sprintf("%.0f%% / %.0f%% / %.0f%%", 100 * fg$ve[1], 100 * fg$ve[2], 100 * fg$ve[3]),
+                 paste(sprintf("%.3f", abs(colSums(fg$phi * fg_tr$phi))[1:3]), collapse = ", "),
+                 sprintf("%.0f%%", 100 * quiet_share),
+                 sprintf("%.2f", cor(log(cs_unl$magnitude), cs_unl$shape_index))))
+
+tibble(set = c("unlabeled", "training"),
+       compounds = c(nrow(cs_unl), nrow(cs_tr)),
+       share_magnitude_above_2.5 = round(c(mean(cs_unl$magnitude > 2.5), mean(cs_tr$magnitude > 2.5)), 2),
+       median_magnitude = round(c(median(cs_unl$magnitude), median(cs_tr$magnitude)), 2))
+```
+
+- **Most unlabeled compounds are transcriptionally quiet in A549.**
+  - The median activity curve sits on the chance level (about 44 probes with |z| ≥ 2) at every
+    dose.
+  - About two-thirds of the unlabeled compounds never exceed 100 active probes at any dose.
+- **The training set is not a random sample of this landscape.**
+  - Training compounds are enriched for strong responders: a much larger share of them sit in the
+    high-magnitude cluster (table above).
+  - Classifiers trained on them are calibrated to a more active population than the unlabeled
+    library.
+- **The dose-response shapes are the same.** The unlabeled FPCA recovers the training
+  eigenfunctions (|cosine| 0.985 for magnitude, 0.97 for early-vs-late, 0.88 for curvature). The
+  basis is stable and can be estimated from unlabeled data, as `R/fda_representations.R` does.
+- **The variance split differs because of noise, not new structure.**
+  - Gene FPC1 explains 38% in the unlabeled data, against 64% in the training data.
+  - FPC4–6 form a flat floor at about 11% each, twice the training level. Those noise components
+    point in arbitrary directions (cosine 0.02–0.7 with training), as noise components should.
+  - The quiet unlabeled curves are mostly noise, which spreads variance evenly across all 6
+    components.
+- **Shape tracks signal strength.** Weak compounds sit near the noise value of the shape index (about
+  1), and strong compounds have a low index (a consistent, monotone dose response). The
+  correlation of log magnitude with shape index is negative. Dose shape is only interpretable for
+  compounds with real signal.
+- **Class positions agree with the training-only FPCA.** Loud classes (proteasome, MEK, HSP, HDAC)
+  lie at high activity, and quiet classes (JAK, RAF, PARP, AKT, EGFR) lie inside the bulk of the
+  unlabeled cloud, where they are hard to tell apart from inactive compounds.
